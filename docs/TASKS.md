@@ -11,16 +11,23 @@
 **Goal:** Verify the local LLM runtime is available before writing any API code.
 
 **Steps:**
-1. Download and install Ollama from https://ollama.com/download.
+1. Download and install Ollama from https://ollama.com/download on the host machine.
 2. Pull a lightweight model: `ollama pull llama3` (or `mistral` for lower RAM).
-3. Test the endpoint manually:
+3. Start the `ollama-api` NestJS wrapper: `npx nx serve ollama-api` (listens on port 3001).
+4. Find the host machine's WiFi IP (`ipconfig` / `ip addr`) — e.g. `192.168.1.199`.
+5. Smoke-test the wrapper from any device on the same network:
    ```bash
-   curl http://localhost:11434/api/chat \
-     -d '{"model":"llama3","messages":[{"role":"user","content":"ping"}],"stream":false}'
+   curl -X POST http://<WIFI_IP>:3001/api/ollama/chat/stream \
+     -H "Content-Type: application/json" \
+     -H "Accept: text/event-stream" \
+     --no-buffer \
+     -d '{"model":"llama3","messages":[{"role":"user","content":"ping"}]}'
    ```
-4. Confirm a JSON response with a `message.content` field.
+6. Confirm streaming token output in the response.
 
-**Acceptance criteria:** `curl` returns a valid response; Ollama service starts on boot.
+**Note:** The WiFi IP changes with DHCP leases. Always set `OLLAMA_API_URL` in `apps/api/.env` (or workspace `.env`) to the current IP before running the stack.
+
+**Acceptance criteria:** `curl` streams tokens from `ollama-api`; Ollama daemon starts on boot of the host machine.
 
 ---
 
@@ -34,7 +41,7 @@ npm install \
   passport passport-jwt \
   bcrypt \
   class-validator class-transformer \
-  @prisma/client prisma \
+  @nestjs/mongoose mongoose \
   helmet \
   axios
 npm install --save-dev \
@@ -62,23 +69,24 @@ npm install \
 
 ---
 
-### TASK-04 · Bootstrap Prisma and SQLite schema
-**Goal:** Create the database schema for users, conversations, messages, and data records.
+### TASK-04 · Connect to MongoDB Atlas and define Mongoose schemas
+**Goal:** Wire up MongoDB Atlas as the database and define schemas for users, conversations, messages, and data records.
 
 **Steps:**
-1. Initialise Prisma: `npx prisma init --datasource-provider sqlite`
-2. Move the generated `prisma/` folder into `apps/api/prisma/`.
-3. Set `DATABASE_URL="file:./dev.db"` in `.env`.
-4. Replace the default schema with the schema from [docs/ARCHITECTURE.md](ARCHITECTURE.md#database-schema).
-5. Run `npx prisma migrate dev --name init --schema apps/api/prisma/schema.prisma`.
-6. Create `apps/api/src/app/prisma/prisma.module.ts` and `prisma.service.ts`.
+1. Create a free MongoDB Atlas cluster at https://cloud.mongodb.com and obtain the connection string (e.g. `mongodb+srv://<user>:<pass>@cluster0.xxxxx.mongodb.net/local-ai`).
+2. Add `MONGODB_URI` to `.env` (see TASK-05).
+3. Register `MongooseModule.forRootAsync` in `AppModule`, reading the URI from `ConfigService`.
+4. Create Mongoose schema files (using `@nestjs/mongoose` decorators) for each domain.
 
 **Files to create:**
-- `apps/api/prisma/schema.prisma`
-- `apps/api/src/app/prisma/prisma.module.ts`
-- `apps/api/src/app/prisma/prisma.service.ts`
+- `apps/api/src/app/database/schemas/user.schema.ts`
+- `apps/api/src/app/database/schemas/conversation.schema.ts`
+- `apps/api/src/app/database/schemas/message.schema.ts`
+- `apps/api/src/app/database/schemas/data-record.schema.ts`
 
-**Acceptance criteria:** `npx prisma studio` opens and shows all four tables; `PrismaService` can be injected into any module.
+Each schema must match the structure in [docs/ARCHITECTURE.md](ARCHITECTURE.md#database-schema).
+
+**Acceptance criteria:** `MongooseModule` connects without errors; injecting a model into a service and calling `.find({})` returns an empty array on a fresh cluster.
 
 ---
 
@@ -91,10 +99,19 @@ npm install \
    PORT=3000
    JWT_SECRET=<generate-a-random-32-char-string>
    JWT_EXPIRY=15m
-   DATABASE_URL=file:./apps/api/prisma/dev.db
-   OLLAMA_BASE_URL=http://localhost:11434
+   MONGODB_URI=mongodb+srv://<user>:<pass>@cluster0.xxxxx.mongodb.net/local-ai
+   # URL of the ollama-api NestJS wrapper — change IP to match the WiFi host
+   OLLAMA_API_URL=http://192.168.1.199:3001
    OLLAMA_MODEL=llama3
    ALLOWED_ORIGINS=http://localhost:4200
+   ```
+
+   For the `ollama-api` app itself, create `apps/ollama-api/.env`:
+   ```
+   PORT=3001
+   # Ollama daemon on the same machine as ollama-api
+   OLLAMA_BASE_URL=http://localhost:11434
+   OLLAMA_MODEL=llama3
    ```
 2. Register `ConfigModule.forRoot({ isGlobal: true })` in `AppModule`.
 3. Inject `ConfigService` wherever env vars are needed.
@@ -262,9 +279,9 @@ streamChat(
 ```
 
 **Service — `buildContext(userId, conversationId)`:**
-1. Verify the conversation belongs to `userId` (throw `ForbiddenException` if not).
-2. Fetch last 10 messages from the conversation (for history).
-3. Fetch user's `DataRecord` rows (max 5 most recent, for RAG context).
+1. Verify the conversation belongs to `userId` via `ConversationModel.findOne({ _id: conversationId, userId })` (throw `ForbiddenException` if not found).
+2. Fetch last 10 messages: `MessageModel.find({ conversationId }).sort({ createdAt: 1 }).limit(10)`.
+3. Fetch user's `DataRecord` rows (max 5 most recent): `DataRecordModel.find({ userId }).sort({ createdAt: -1 }).limit(5)`.
 4. Assemble a `messages` array for Ollama:
    - System message: `"You are a helpful assistant. Use the following user data as context:\n<records>"`.
    - Prior conversation messages.
@@ -513,7 +530,7 @@ GET    /api/conversations/:id       ← get with messages (verify ownership)
 DELETE /api/conversations/:id       ← delete (verify ownership)
 ```
 
-**Acceptance criteria:** All queries include `where: { userId }` — confirmed via service unit tests with a mocked PrismaService.
+**Acceptance criteria:** All queries include `{ userId }` in the filter — confirmed via service unit tests with a mocked Mongoose model.
 
 ---
 
@@ -557,7 +574,7 @@ DELETE /api/conversations/:id       ← delete (verify ownership)
 | 01 | Infra | Install Ollama + pull model | XS |
 | 02 | Infra | Install backend deps | XS |
 | 03 | Infra | Install frontend deps | XS |
-| 04 | Infra | Prisma schema + migration | S |
+| 04 | Infra | MongoDB Atlas + Mongoose schemas | S |
 | 05 | Infra | .env + ConfigModule setup | XS |
 | 06 | Auth | AuthModule (register/login) | M |
 | 07 | Auth | JwtAuthGuard + RolesGuard | S |

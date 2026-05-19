@@ -35,13 +35,22 @@
 │         │          └──────────────────────────│────────────────────┘│
 │         │                                     │                     │
 │  ┌──────▼───────┐                    ┌────────▼───────┐            │
-│  │  PrismaDB    │◄───────────────────│  OllamaService │            │
-│  │  (SQLite)    │  user-scoped query │  (HTTP client) │            │
+│  │  MongoDB     │◄───────────────────│  OllamaService │            │
+│  │  Atlas       │  user-scoped query │  (HTTP client) │            │
 │  └──────────────┘                    └────────────────┘            │
 └─────────────────────────────────────────────────────────────────────┘
-                                                  │
-                                    ┌─────────────▼──────────────┐
-                                    │  Ollama  (localhost:11434)  │
+                                                  │  WiFi / LAN
+                                                  │  OLLAMA_API_URL
+                                    ┌─────────────▼──────────────────────┐
+                                    │  ollama-api  (<WIFI_IP>:3001/api)   │
+                                    │  NestJS wrapper — apps/ollama-api   │
+                                    │  POST /ollama/chat/stream           │
+                                    │  Configurable via OLLAMA_API_URL    │
+                                    │  e.g. http://192.168.1.199:3001     │
+                                    └──────────────┬─────────────────────┘
+                                                   │ localhost
+                                    ┌──────────────▼─────────────┐
+                                    │  Ollama daemon (:11434)     │
                                     │  Model: llama3 / mistral    │
                                     │  Runs entirely on-device    │
                                     └────────────────────────────┘
@@ -55,7 +64,7 @@
 AppModule
  ├── ConfigModule          (global, loads .env)
  ├── ThrottlerModule       (rate limiting)
- ├── PrismaModule          (database singleton)
+ ├── MongooseModule        (MongoDB Atlas connection)
  ├── AuthModule
  │    ├── UsersModule
  │    ├── JwtModule
@@ -68,46 +77,39 @@ AppModule
 
 ---
 
-## Database Schema (Prisma / SQLite)
+## Database Schema (MongoDB Atlas / Mongoose)
 
-```prisma
-model User {
-  id            String          @id @default(cuid())
-  email         String          @unique
-  passwordHash  String
-  roles         String          @default("user")   // comma-separated: "user,admin"
-  createdAt     DateTime        @default(now())
-  conversations Conversation[]
-  dataRecords   DataRecord[]
+```typescript
+// user.schema.ts
+@Schema({ timestamps: true })
+export class User {
+  @Prop({ required: true, unique: true }) email: string;
+  @Prop({ required: true })              passwordHash: string;
+  @Prop({ default: 'user' })             roles: string;   // comma-separated: "user,admin"
 }
 
-model Conversation {
-  id        String    @id @default(cuid())
-  userId    String
-  user      User      @relation(fields: [userId], references: [id])
-  title     String?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
-  messages  Message[]
+// conversation.schema.ts
+@Schema({ timestamps: true })
+export class Conversation {
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true }) userId: Types.ObjectId;
+  @Prop()                                                                      title?: string;
 }
 
-model Message {
-  id             String       @id @default(cuid())
-  conversationId String
-  conversation   Conversation @relation(fields: [conversationId], references: [id])
-  role           String       // "user" | "assistant"
-  content        String
-  createdAt      DateTime     @default(now())
+// message.schema.ts
+@Schema({ timestamps: true })
+export class Message {
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'Conversation', required: true }) conversationId: Types.ObjectId;
+  @Prop({ required: true, enum: ['user', 'assistant'] })                              role: string;
+  @Prop({ required: true })                                                           content: string;
 }
 
-model DataRecord {
-  id        String   @id @default(cuid())
-  userId    String
-  user      User     @relation(fields: [userId], references: [id])
-  title     String
-  body      String
-  tags      String   @default("")
-  createdAt DateTime @default(now())
+// data-record.schema.ts
+@Schema({ timestamps: true })
+export class DataRecord {
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true }) userId: Types.ObjectId;
+  @Prop({ required: true })  title: string;
+  @Prop({ required: true })  body: string;
+  @Prop({ default: [] })     tags: string[];
 }
 ```
 
@@ -149,10 +151,9 @@ Incoming POST /api/chat/stream
 ### RBAC Data Isolation
 ```
 ChatService.buildContext(userId, conversationId)
-  → prisma.dataRecord.findMany({ where: { userId } })  ← always scoped
-  → prisma.message.findMany({ where: {
-       conversation: { userId }                         ← ownership check
-    }})
+  → DataRecordModel.find({ userId })                              ← always scoped
+  → ConversationModel.findOne({ _id: conversationId, userId })    ← ownership check
+  → MessageModel.find({ conversationId })                         ← only after ownership verified
   → Never uses a caller-supplied userId; always from request.user.sub
 ```
 
@@ -208,6 +209,29 @@ apps/ui/src/app/
     components/
       ProtectedRoute.tsx
       LoadingSpinner.tsx
+```
+
+---
+
+## Ollama API — WiFi / LAN Access
+
+The `ollama-api` app (`apps/ollama-api/`) is a thin NestJS service that wraps the local Ollama daemon and exposes it over the network. It runs on **port 3001** and is reachable from other devices on the same WiFi/LAN.
+
+| Setting | Default | Override |
+|---------|---------|----------|
+| Service listen port | `3001` | `PORT` env var in `apps/ollama-api` |
+| Ollama daemon URL | `http://localhost:11434` | `OLLAMA_BASE_URL` in `apps/ollama-api` |
+| Client connection URL | `http://192.168.1.199:3001` | `OLLAMA_API_URL` in `apps/api` `.env` |
+
+> **IP is not fixed.** Set `OLLAMA_API_URL` in the API's `.env` to whatever LAN address the machine hosting `ollama-api` is currently assigned.
+
+### Quick smoke-test over WiFi
+```bash
+curl -X POST http://<WIFI_IP>:3001/api/ollama/chat/stream \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  --no-buffer \
+  -d '{"model":"llama3","messages":[{"role":"user","content":"ping"}]}'
 ```
 
 ---
