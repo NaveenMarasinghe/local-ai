@@ -5,8 +5,9 @@
 
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app/app.module';
+import helmet from 'helmet';
 import * as os from 'os';
+import { AppModule } from './app/app.module';
 
 function getLocalNetworkIp(): string | null {
   const interfaces = os.networkInterfaces();
@@ -23,6 +24,9 @@ function getLocalNetworkIp(): string | null {
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
+  app.use(helmet());
+  app.use(helmet.hsts({ maxAge: 31536000 }));
+
   const allowedOrigins = process.env.ALLOWED_ORIGINS
     ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim())
     : ['http://localhost:4200'];
@@ -33,7 +37,11 @@ async function bootstrap() {
   });
 
   app.useGlobalPipes(
-    new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true }),
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
   );
 
   const globalPrefix = 'api';

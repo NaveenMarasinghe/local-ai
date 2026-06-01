@@ -14,8 +14,8 @@ Build a secure, locally hosted AI assistant embedded in a React/NestJS web dashb
 |-------|-----------|
 | Frontend | React 19, Vite, TypeScript, React Router v6 |
 | Backend | NestJS 11, TypeScript, Webpack |
-| Local LLM | Ollama (HTTP API on `localhost:11434`) |
-| Database | SQLite via Prisma ORM |
+| Local LLM | Ollama (HTTP API on local wifi hosted) |
+| Database | MongoDB Atlas via Mongoose (`@nestjs/mongoose`) |
 | Auth | JWT (Passport.js), bcrypt |
 | Monorepo | Nx 22 workspace |
 
@@ -25,13 +25,17 @@ Build a secure, locally hosted AI assistant embedded in a React/NestJS web dashb
 
 ```
 apps/
-  api/          ← NestJS backend  (port 3000, prefix /api)
-  api-e2e/      ← Jest API integration tests
-  ui/           ← React Vite frontend (port 4200)
-  ui-e2e/       ← Playwright browser tests
+  api/           ← NestJS backend  (port 3000, prefix /api)
+  api-e2e/       ← Jest API integration tests
+  ollama-api/    ← NestJS Ollama WiFi/LAN wrapper (port 3001, prefix /api)
+  ollama-api-e2e/← Jest integration tests for ollama-api
+  ui/            ← React Vite frontend (port 4200)
+  ui-e2e/        ← Playwright browser tests
 ```
 
 All shared TypeScript paths are declared in `tsconfig.base.json`.
+
+> **`ollama-api`** is a thin NestJS service that wraps the local Ollama daemon and exposes `POST /api/ollama/chat/stream` over WiFi/LAN. The main `api` app calls it via `OLLAMA_API_URL` — it never talks to the Ollama daemon directly.
 
 ---
 
@@ -42,13 +46,15 @@ All shared TypeScript paths are declared in `tsconfig.base.json`.
 - Use `class-validator` + `class-transformer` DTOs for every incoming request body.
 - Every controller method must be covered by a guard; there are no public endpoints except `/api/auth/login` and `/api/auth/register`.
 - Keep modules focused: one module per domain (auth, chat, users, data-records).
+- Define database schemas using `@nestjs/mongoose` decorators in `apps/api/src/app/database/schemas/`.
 
 ### Backend (NestJS)
 - Place each domain under `apps/api/src/app/<domain>/`.
 - Module structure: `<domain>.module.ts`, `<domain>.controller.ts`, `<domain>.service.ts`, `dto/`, `guards/`, `strategies/`.
 - Use NestJS `@UseGuards(JwtAuthGuard, RolesGuard)` on every protected route.
 - Streaming responses to the frontend use **Server-Sent Events (SSE)** via `@Sse()` — never WebSockets for this feature.
-- Database access goes through `PrismaService` injected into the relevant service; raw SQL is forbidden.
+- Database access goes through injected Mongoose models (`@InjectModel`); raw queries are forbidden.
+- All user-scoped queries **must** filter by `userId` derived from the verified JWT payload — never from user-supplied input.
 - Configuration (ports, secrets, Ollama URL) is loaded from environment variables via `@nestjs/config`; no hardcoded secrets.
 
 ### Frontend (React)
@@ -64,7 +70,7 @@ All shared TypeScript paths are declared in `tsconfig.base.json`.
 
 ### 1. RBAC Data Isolation
 - The JWT payload carries `{ sub: userId, roles: string[] }`.
-- Every database query that touches business data **must** include a `WHERE userId = :currentUser` clause through the Prisma service.
+- Every Mongoose query that touches business data **must** include a `{ userId: currentUser }` filter.
 - The `RolesGuard` reads `@Roles(...)` metadata and rejects requests whose JWT `roles` field does not match.
 - Never trust user-supplied IDs; always derive the scoped user ID from `request.user` (the verified JWT payload).
 
@@ -84,9 +90,18 @@ All shared TypeScript paths are declared in `tsconfig.base.json`.
 
 ## Ollama Integration Contract
 
-- Base URL: `process.env.OLLAMA_BASE_URL` (default `http://localhost:11434`).
-- Chat endpoint: `POST /api/chat` with body `{ model, messages: [{role, content}], stream: true }`.
-- The `OllamaService` pipes the chunked NDJSON response directly into the NestJS SSE `Observable`.
+### Two-hop architecture
+```
+api (port 3000)
+  └─► ollama-api (OLLAMA_API_URL, e.g. http://192.168.1.199:3001)
+        └─► Ollama daemon (OLLAMA_BASE_URL, default http://localhost:11434)
+```
+
+- **`api`** calls `ollama-api` via `process.env.OLLAMA_API_URL` (e.g. `http://192.168.1.199:3001`). This IP is the WiFi/LAN address of the machine hosting `ollama-api` and changes with DHCP — always update `.env` before running.
+- **`ollama-api`** forwards to the Ollama daemon via its own `process.env.OLLAMA_BASE_URL` (default `http://localhost:11434`).
+- Streaming endpoint: `POST /api/ollama/chat/stream` with body `{ model, messages: [{role, content}] }`.
+- Response: chunked NDJSON; each line has shape `{ message: { content: string }, done: boolean }`. Parse each chunk, emit `message.content`, complete on `done === true`.
+- The `OllamaService` in `api` wraps the streamed response in an RxJS `Observable<string>` consumed by the NestJS `@Sse()` endpoint.
 - Model name configurable via `process.env.OLLAMA_MODEL` (default `llama3`).
 - **Never** import or call any external AI SDK (`openai`, `@anthropic-ai/sdk`, `@google/generative-ai`, etc.).
 
@@ -96,13 +111,24 @@ All shared TypeScript paths are declared in `tsconfig.base.json`.
 
 ```
 User message
-  → React UI
+  → React UI  (fetch + ReadableStream)
   → POST /api/chat/stream  (JWT + RBAC guard)
   → PromptSanitizationMiddleware
-  → ChatService.buildContext()   (fetches user-scoped records from DB)
-  → OllamaService.streamChat()   (POST to local Ollama, stream=true)
-  → SSE back to browser
-  → Incremental text render
+  → ChatService.buildContext()     (fetches user-scoped records from MongoDB)
+  → OllamaService.streamChat()     (POST to ollama-api via OLLAMA_API_URL)
+  → ollama-api  (POST /api/ollama/chat/stream → Ollama daemon :11434)
+  → NDJSON chunks back to OllamaService → RxJS Observable<string>
+  → SSE (event: delta / event: done) back to browser
+  → Incremental token render in MessageBubble
+```
+
+### SSE event format
+```
+event: delta
+data: {"token": "Hello"}
+
+event: done
+data: {"conversationId": "...", "messageId": "..."}
 ```
 
 ---
@@ -114,20 +140,31 @@ User message
 | `PORT` | `3000` | API server port |
 | `JWT_SECRET` | — | **Required**. Min 32 chars. Never commit. |
 | `JWT_EXPIRY` | `15m` | Access token lifetime |
-| `DATABASE_URL` | `file:./dev.db` | Prisma SQLite path |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama host |
-| `OLLAMA_MODEL` | `llama3` | Model tag to use |
+| `MONGODB_URI` | — | **Required**. MongoDB Atlas connection string |
+| `OLLAMA_API_URL` | `http://localhost:3001` | URL of the `ollama-api` NestJS wrapper (set to WiFi IP in LAN mode) |
+| `OLLAMA_MODEL` | `llama3` | Model tag passed in the request to `ollama-api` |
 | `ALLOWED_ORIGINS` | `http://localhost:4200` | CORS allowed origins |
 
-Create a `.env` file at the workspace root (already gitignored).
+Create a `.env` at the workspace root (already gitignored). The `ollama-api` app uses its own `apps/ollama-api/.env`:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PORT` | `3001` | `ollama-api` listen port |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama daemon URL (on the same machine as `ollama-api`) |
+| `OLLAMA_MODEL` | `llama3` | Default model tag |
 
 ---
 
 ## Nx Commands
 
 ```bash
-# Serve both apps concurrently
-npx nx run-many -t serve --projects=api,ui
+# Serve all apps concurrently
+npx nx run-many -t serve --projects=api,ollama-api,ui
+
+# Serve individually
+npx nx serve api          # port 3000
+npx nx serve ollama-api   # port 3001
+npx nx serve ui           # port 4200
 
 # Generate a new NestJS module inside the API app
 npx nx g @nx/nest:module <name> --project=api --directory=app/<name>
@@ -137,5 +174,6 @@ npx nx run-many -t test
 
 # Run e2e tests
 npx nx e2e api-e2e
+npx nx e2e ollama-api-e2e
 npx nx e2e ui-e2e
 ```
