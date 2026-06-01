@@ -7,9 +7,8 @@ export interface ChatMessage {
   content: string;
   pending?: boolean;
 }
-
 export function useStreamChat(conversationId: string) {
-  const { token } = useAuth();
+  const { token, logout } = useAuth();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
 
@@ -70,6 +69,10 @@ export function useStreamChat(conversationId: string) {
         });
 
         if (!response.ok) {
+          if (response.status === 401) {
+            logout();
+            return;
+          }
           const body = await response.json() as { error?: string };
           const errorText =
             body.error === 'PROMPT_INJECTION_DETECTED'
@@ -88,6 +91,7 @@ export function useStreamChat(conversationId: string) {
         const reader = response.body!.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let currentEvent = 'delta';
 
         while (true) {
           const { done, value } = await reader.read();
@@ -98,12 +102,28 @@ export function useStreamChat(conversationId: string) {
           buffer = lines.pop() ?? '';
 
           for (const line of lines) {
-            if (line.startsWith('data:')) {
+            if (line.startsWith('event:')) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
               const jsonStr = line.slice(5).trim();
               if (!jsonStr) continue;
               try {
-                const parsed = JSON.parse(jsonStr) as { token?: string };
-                if (parsed.token) {
+                const parsed = JSON.parse(jsonStr) as { token?: string; error?: string };
+                if (currentEvent === 'error' || parsed.error) {
+                  const errText =
+                    parsed.error === 'PROMPT_INJECTION_DETECTED'
+                      ? 'Message blocked: potential injection attempt detected.'
+                      : parsed.error === 'SERVICE_UNAVAILABLE'
+                      ? 'AI service is temporarily unavailable. Please try again.'
+                      : `Error: ${parsed.error ?? 'Unknown error'}`;
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === pendingMsg.id
+                        ? { ...m, content: errText, pending: false }
+                        : m,
+                    ),
+                  );
+                } else if (parsed.token) {
                   setMessages((prev) =>
                     prev.map((m) =>
                       m.id === pendingMsg.id
@@ -115,6 +135,7 @@ export function useStreamChat(conversationId: string) {
               } catch {
                 /* non-JSON line, skip */
               }
+              currentEvent = 'delta';
             }
           }
         }

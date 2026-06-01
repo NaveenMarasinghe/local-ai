@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
-import axios, { isAxiosError } from 'axios';
+import axios from 'axios';
 import { Model, Types } from 'mongoose';
 import { Observable } from 'rxjs';
 import {
@@ -52,7 +52,7 @@ export class ChatService {
     jwt: string,
   ): Observable<{ event: string; data: string }> {
     if (dto.templateId) {
-      return this.forwardToRagApi(dto, jwt);
+      return this.forwardToRagApi(dto, userId, jwt);
     }
     return new Observable((subscriber) => {
       this.buildContextAndStream(dto, userId, subscriber).catch((err: unknown) => {
@@ -64,70 +64,103 @@ export class ChatService {
 
   private forwardToRagApi(
     dto: SendMessageDto,
+    userId: string,
     jwt: string,
   ): Observable<{ event: string; data: string }> {
     return new Observable((subscriber) => {
-      axios
-        .post(
-          `${this.ragApiUrl}/api/rag/stream`,
-          {
-            conversationId: dto.conversationId,
-            message: dto.message,
-            templateId: dto.templateId,
-          },
-          {
-            responseType: 'stream',
-            headers: {
-              'x-internal-api-key': this.internalApiKey,
-              Authorization: `Bearer ${jwt}`,
-              'Content-Type': 'application/json',
-            },
-          },
-        )
-        .then((response) => {
-          let buffer = '';
-
-          response.data.on('data', (chunk: Buffer) => {
-            buffer += chunk.toString();
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-
-            let currentEvent = 'message';
-            for (const line of lines) {
-              if (line.startsWith('event:')) {
-                currentEvent = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                const jsonStr = line.slice(5).trim();
-                if (jsonStr) {
-                  subscriber.next({ event: currentEvent, data: jsonStr });
-                  currentEvent = 'message';
-                }
-              }
-            }
-          });
-
-          response.data.on('end', () => subscriber.complete());
-          response.data.on('error', (err: Error) => {
-            this.logger.error('rag-api stream error', err.message);
-            subscriber.next({
-              event: 'error',
-              data: JSON.stringify({ error: err.message }),
-            });
-            subscriber.complete();
-          });
-        })
-        .catch((err: unknown) => {
-          const message = isAxiosError(err)
-            ? `rag-api ${err.response?.status ?? 'unreachable'}`
-            : String(err);
-          this.logger.error('rag-api forwarding error', message);
-          subscriber.next({
-            event: 'error',
-            data: JSON.stringify({ error: message }),
-          });
-          subscriber.complete();
-        });
+      this.prepareAndForward(dto, userId, jwt, subscriber).catch((err: unknown) => {
+        this.logger.error('RAG prepare error', err);
+        subscriber.next({ event: 'error', data: JSON.stringify({ error: String(err) }) });
+        subscriber.complete();
+      });
     });
+  }
+
+  private async prepareAndForward(
+    dto: SendMessageDto,
+    userId: string,
+    jwt: string,
+    subscriber: { next: (v: { event: string; data: string }) => void; complete: () => void },
+  ): Promise<void> {
+    // RBAC: verify conversation belongs to this user
+    const conversation = await this.conversationModel.findOne({
+      _id: new Types.ObjectId(dto.conversationId),
+      userId: new Types.ObjectId(userId),
+    });
+    if (!conversation) {
+      subscriber.next({ event: 'error', data: JSON.stringify({ error: 'Conversation not found' }) });
+      subscriber.complete();
+      return;
+    }
+
+    // Save user message
+    await this.messageModel.create({
+      conversationId: new Types.ObjectId(dto.conversationId),
+      role: 'user',
+      content: dto.message,
+    });
+
+    let assistantContent = '';
+
+    const response = await axios.post(
+      `${this.ragApiUrl}/api/rag/stream`,
+      { conversationId: dto.conversationId, message: dto.message, templateId: dto.templateId },
+      {
+        responseType: 'stream',
+        headers: {
+          'x-internal-api-key': this.internalApiKey,
+          Authorization: `Bearer ${jwt}`,
+          'Content-Type': 'application/json',
+        },
+      },
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      let buffer = '';
+
+      response.data.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString();
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        let currentEvent = 'delta';
+        for (const line of lines) {
+          if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const jsonStr = line.slice(5).trim();
+            if (jsonStr) {
+              subscriber.next({ event: currentEvent, data: jsonStr });
+              if (currentEvent === 'delta') {
+                try {
+                  const parsed = JSON.parse(jsonStr) as { token?: string };
+                  if (parsed.token) assistantContent += parsed.token;
+                } catch { /* skip */ }
+              }
+              currentEvent = 'delta';
+            }
+          }
+        }
+      });
+
+      response.data.on('end', () => resolve());
+      response.data.on('error', (err: Error) => {
+        this.logger.error('rag-api stream error', err.message);
+        subscriber.next({ event: 'error', data: JSON.stringify({ error: err.message }) });
+        resolve();
+      });
+    });
+
+    // Save assistant reply (only if we got content)
+    if (assistantContent) {
+      await this.messageModel.create({
+        conversationId: new Types.ObjectId(dto.conversationId),
+        role: 'assistant',
+        content: assistantContent,
+      });
+    }
+
+    subscriber.complete();
   }
 
   private async buildContextAndStream(
