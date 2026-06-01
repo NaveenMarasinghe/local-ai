@@ -37,7 +37,7 @@ export function useStreamChat(conversationId: string) {
   }, [conversationId, token]);
 
   const sendMessage = useCallback(
-    async (text: string): Promise<void> => {
+    async (text: string, templateId?: string): Promise<void> => {
       if (!text.trim() || isStreaming || !token) return;
 
       const userMsg: ChatMessage = {
@@ -62,7 +62,11 @@ export function useStreamChat(conversationId: string) {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ conversationId, message: text }),
+          body: JSON.stringify({
+            conversationId,
+            message: text,
+            ...(templateId ? { templateId } : {}),
+          }),
         });
 
         if (!response.ok) {

@@ -3,6 +3,7 @@ import {
   Module,
   NestModule,
 } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
 import { MongooseModule } from '@nestjs/mongoose';
 import {
   Conversation,
@@ -23,6 +24,7 @@ import { PromptSanitizationMiddleware } from './middleware/prompt-sanitization.m
 
 @Module({
   imports: [
+    ConfigModule,
     MongooseModule.forFeature([
       { name: Conversation.name, schema: ConversationSchema },
       { name: Message.name, schema: MessageSchema },

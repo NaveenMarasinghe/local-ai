@@ -12,7 +12,7 @@ interface Conversation {
 
 export function Sidebar() {
   const navigate = useNavigate();
-  const { logout } = useAuth();
+  const { logout, user } = useAuth();
   const queryClient = useQueryClient();
 
   const { data: conversations = [] } = useQuery<Conversation[]>({
@@ -76,6 +76,14 @@ export function Sidebar() {
         >
           Data Records
         </Link>
+        {user?.roles.includes('admin') && (
+          <Link
+            to="/templates"
+            className="block px-3 py-2 rounded-md text-sm text-gray-300 hover:bg-gray-700 hover:text-white"
+          >
+            Templates
+          </Link>
+        )}
         <button
           onClick={handleLogout}
           className="w-full text-left px-3 py-2 rounded-md text-sm text-gray-300 hover:bg-gray-700 hover:text-white"

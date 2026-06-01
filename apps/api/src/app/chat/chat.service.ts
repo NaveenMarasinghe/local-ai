@@ -3,7 +3,9 @@ import {
   Injectable,
   Logger,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
+import axios, { isAxiosError } from 'axios';
 import { Model, Types } from 'mongoose';
 import { Observable } from 'rxjs';
 import {
@@ -25,6 +27,9 @@ import { SendMessageDto } from './dto/send-message.dto';
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
 
+  private readonly ragApiUrl: string;
+  private readonly internalApiKey: string;
+
   constructor(
     @InjectModel(Conversation.name)
     private readonly conversationModel: Model<ConversationDocument>,
@@ -33,17 +38,95 @@ export class ChatService {
     @InjectModel(DataRecord.name)
     private readonly dataRecordModel: Model<DataRecordDocument>,
     private readonly ollamaService: OllamaService,
-  ) {}
+    private readonly configService: ConfigService,
+  ) {
+    this.ragApiUrl =
+      this.configService.get<string>('RAG_API_URL') ?? 'http://localhost:3002';
+    this.internalApiKey =
+      this.configService.get<string>('INTERNAL_API_KEY') ?? '';
+  }
 
   streamChat(
     dto: SendMessageDto,
     userId: string,
+    jwt: string,
   ): Observable<{ event: string; data: string }> {
+    if (dto.templateId) {
+      return this.forwardToRagApi(dto, jwt);
+    }
     return new Observable((subscriber) => {
       this.buildContextAndStream(dto, userId, subscriber).catch((err: unknown) => {
         this.logger.error('Chat stream error', err);
         subscriber.error(err);
       });
+    });
+  }
+
+  private forwardToRagApi(
+    dto: SendMessageDto,
+    jwt: string,
+  ): Observable<{ event: string; data: string }> {
+    return new Observable((subscriber) => {
+      axios
+        .post(
+          `${this.ragApiUrl}/api/rag/stream`,
+          {
+            conversationId: dto.conversationId,
+            message: dto.message,
+            templateId: dto.templateId,
+          },
+          {
+            responseType: 'stream',
+            headers: {
+              'x-internal-api-key': this.internalApiKey,
+              Authorization: `Bearer ${jwt}`,
+              'Content-Type': 'application/json',
+            },
+          },
+        )
+        .then((response) => {
+          let buffer = '';
+
+          response.data.on('data', (chunk: Buffer) => {
+            buffer += chunk.toString();
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+
+            let currentEvent = 'message';
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                currentEvent = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                const jsonStr = line.slice(5).trim();
+                if (jsonStr) {
+                  subscriber.next({ event: currentEvent, data: jsonStr });
+                  currentEvent = 'message';
+                }
+              }
+            }
+          });
+
+          response.data.on('end', () => subscriber.complete());
+          response.data.on('error', (err: Error) => {
+            this.logger.error('rag-api stream error', err.message);
+            subscriber.next({
+              event: 'error',
+              data: JSON.stringify({ error: err.message }),
+            });
+            subscriber.complete();
+          });
+        })
+        .catch((err: unknown) => {
+          const message = isAxiosError(err)
+            ? `rag-api ${err.response?.status ?? 'unreachable'}`
+            : String(err);
+          this.logger.error('rag-api forwarding error', message);
+          subscriber.next({
+            event: 'error',
+            data: JSON.stringify({ error: message }),
+          });
+          subscriber.complete();
+        });
     });
   }
 

@@ -1,17 +1,18 @@
 import React, { FormEvent, KeyboardEvent, useState } from 'react';
 
 interface ChatInputProps {
-  onSend: (text: string) => void;
+  onSend: (text: string, templateId?: string) => void;
   disabled: boolean;
+  templateId?: string;
 }
 
-export function ChatInput({ onSend, disabled }: ChatInputProps) {
+export function ChatInput({ onSend, disabled, templateId }: ChatInputProps) {
   const [text, setText] = useState('');
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!text.trim() || disabled) return;
-    onSend(text.trim());
+    onSend(text.trim(), templateId);
     setText('');
   };
 
@@ -19,7 +20,7 @@ export function ChatInput({ onSend, disabled }: ChatInputProps) {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (!text.trim() || disabled) return;
-      onSend(text.trim());
+      onSend(text.trim(), templateId);
       setText('');
     }
   };

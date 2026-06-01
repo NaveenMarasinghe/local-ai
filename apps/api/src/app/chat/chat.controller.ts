@@ -30,8 +30,10 @@ export class ChatController {
     res.flushHeaders();
 
     const userId = req.user.userId;
+    const authHeader = req.headers['authorization'] ?? '';
+    const jwt = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
 
-    this.chatService.streamChat(dto, userId).subscribe({
+    this.chatService.streamChat(dto, userId, jwt).subscribe({
       next: (item) => {
         res.write(`event: ${item.event}\ndata: ${item.data}\n\n`);
       },

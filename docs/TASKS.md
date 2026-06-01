@@ -567,6 +567,327 @@ DELETE /api/conversations/:id       ← delete (verify ownership)
 
 ---
 
+## Phase 8 — RAG API (`rag-api`)
+
+### TASK-22 · Scaffold the `rag-api` NestJS app
+**Goal:** Create the `apps/rag-api` application with the same baseline configuration as `api` (helmet, CORS, ValidationPipe, throttler, ConfigModule, graceful shutdown).
+
+**Command:**
+```bash
+npx nx g @nx/nest:app rag-api --directory=apps/rag-api
+```
+
+**Files to create / modify:**
+- `apps/rag-api/src/main.ts` — bootstrap with `helmet()`, `enableCors()`, global `ValidationPipe`, `useGlobalPipes`, graceful `SIGTERM` shutdown.
+- `apps/rag-api/src/app/app.module.ts` — register `ConfigModule`, `ThrottlerModule`, `MongooseModule.forRootAsync` (reads `MONGODB_URI` from `ConfigService`).
+- `apps/rag-api/.env` — see environment variables table in ARCHITECTURE.md.
+
+**Acceptance criteria:** `npx nx serve rag-api` starts on port 3002 without errors; `GET http://localhost:3002/api/health` returns `{ status: "ok" }`.
+
+---
+
+### TASK-23 · Create the Template Mongoose schema
+**Goal:** Define the `Template` document with the `DataSource` sub-document and required indexes.
+
+**File to create:** `apps/rag-api/src/app/database/schemas/template.schema.ts`
+
+**Schema fields:** `name`, `roles`, `systemPrompt`, `dataSources` (array of `DataSource`), `model?`, `active`.
+**Indexes:** `{ active: 1, roles: 1 }` compound index for list queries.
+
+**Acceptance criteria:** Injecting the model and calling `Template.create({...})` persists a document; `Template.find({ active: true, roles: { $in: ['user'] } })` returns it.
+
+---
+
+### TASK-24 · Build the TemplatesModule (CRUD + in-process cache)
+**Goal:** Expose CRUD endpoints for templates; admin-only for write operations; in-process TTL cache.
+
+**Files to create:**
+```
+apps/rag-api/src/app/templates/
+  templates.module.ts
+  templates.controller.ts    ← GET/POST/PUT/DELETE /api/templates (and /:id)
+  templates.service.ts       ← Mongoose CRUD + Map-based TTL cache
+  dto/
+    create-template.dto.ts   ← name (required), roles (array), systemPrompt (required),
+                                dataSources (array), model (optional)
+    update-template.dto.ts   ← PartialType(CreateTemplateDto)
+```
+
+**Key implementation notes:**
+- `GET /api/templates` filters by `{ active: true, roles: { $in: caller.roles } }`.
+- `GET /api/templates/:id` returns `404` if `active: false` or caller roles don't intersect `template.roles`.
+- `DELETE /api/templates/:id` sets `active: false` (soft-delete).
+- Cache: use a `Map<string, { value: Template; expiresAt: number }>` in `TemplatesService`; invalidate on any write; respect `TEMPLATE_CACHE_TTL_MS` env var (default 60 000 ms).
+- Require `@Roles('admin')` on `POST`, `PUT`, `DELETE`.
+
+**Acceptance criteria:**
+- Admin JWT creates a template; user JWT gets `403`.
+- Second `GET /api/templates/:id` within the TTL window hits the cache (verified in unit tests).
+- Soft-deleted template returns `404`.
+
+---
+
+### TASK-25 · Implement `ApiKeyAuthMiddleware`
+**Goal:** Reject requests to `POST /api/rag/stream` that are missing or have an invalid `x-internal-api-key` header.
+
+**File to create:** `apps/rag-api/src/app/rag/middleware/api-key-auth.middleware.ts`
+
+**Implementation notes:**
+- Compare `req.headers['x-internal-api-key']` against `process.env.INTERNAL_API_KEY` using a constant-time comparison (avoid timing attacks).
+- Apply **only** to `/api/rag/stream` — health and template routes must not require the key.
+- Return `401 { error: "UNAUTHORIZED" }` on mismatch.
+
+**Acceptance criteria:** `POST /api/rag/stream` without the header returns `401`; correct header passes through.
+
+---
+
+### TASK-26 · Implement `PromptSanitizationMiddleware` for `rag-api`
+**Goal:** Mirror the injection-blocking middleware from `api`; apply globally in `rag-api`.
+
+**File to create:** `apps/rag-api/src/app/rag/middleware/prompt-sanitization.middleware.ts`
+
+**Blocked patterns** (same set as `api` — see TASK-09 for the full list).
+
+**Audit log fields:** timestamp, `requestId` (UUID), `userIdHash` (SHA-256 of userId), matched pattern name. Never log raw content.
+
+**Acceptance criteria:** Injection payload returns `400 { error: "PROMPT_INJECTION_DETECTED" }`; log entry is written without the raw message.
+
+---
+
+### TASK-27 · Build `DataSourceFetcherService`
+**Goal:** Fetch all template data sources in parallel, forwarding the user JWT; degrade gracefully on individual failures.
+
+**File to create:** `apps/rag-api/src/app/rag/services/data-source-fetcher.service.ts`
+
+**Implementation notes:**
+- Use `Promise.allSettled` over all `dataSources`.
+- For each source, call `{API_BASE_URL}{dataSource.endpoint}` with `Authorization: Bearer <jwt>` and `dataSource.queryParams` / `dataSource.bodyTemplate`.
+- **SSRF protection:** validate that the resolved URL starts with `API_BASE_URL` before making the request; throw if not.
+- On rejection / non-2xx: log a warning with `dataSource.label` and status; return an empty array for that source.
+- Apply `dataSource.responseJsonPath` (dot-path extraction) and truncate to `dataSource.maxResults` (default 10).
+
+**Acceptance criteria:**
+- Unit test: one source fails → overall result has empty array for that source; other sources succeed.
+- SSRF test: endpoint value `http://evil.example.com/steal` is rejected before the HTTP call.
+
+---
+
+### TASK-28 · Build `ContextBuilderService`
+**Goal:** Assemble the `messages[]` array for Ollama from system prompt, data context, history, and the current message; enforce token budget.
+
+**File to create:** `apps/rag-api/src/app/rag/services/context-builder.service.ts`
+
+**Message assembly order:**
+1. `system` — `template.systemPrompt`.
+2. `system` — data context blocks: `[CONTEXT: <label>]\n<items>\n[/CONTEXT]` per source.
+3. `user`/`assistant` — conversation history (last `MAX_HISTORY_MESSAGES`, oldest first).
+4. `user` — current user message.
+
+**Token budget:** if estimated token count (approx. chars / 4) exceeds `CONTEXT_TOKEN_BUDGET`, truncate oldest history first, then excess data items from the last source backwards. Never truncate the system prompt.
+
+**Acceptance criteria:** Unit tests verify correct order, correct truncation priority, and that system prompt is never removed.
+
+---
+
+### TASK-29 · Build `OllamaForwarderService` with circuit breaker
+**Goal:** POST the assembled messages to `ollama-api`, pipe NDJSON chunks as SSE events, and open a circuit breaker after repeated failures.
+
+**File to create:** `apps/rag-api/src/app/rag/services/ollama-forwarder.service.ts`
+
+**Implementation notes:**
+- POST `{ model, messages }` to `{OLLAMA_API_URL}/api/ollama/chat/stream` with `responseType: 'stream'`.
+- Parse each NDJSON line: emit `event: delta` with `{ token: chunk.message.content }`; emit `event: done` on `done === true`.
+- Timeout: abort and emit `event: error` if no chunk arrives within `OLLAMA_STREAM_TIMEOUT_MS`.
+- Circuit breaker: open after 5 consecutive failures; half-open after 30 s (use `opossum` or a hand-rolled counter).
+- On circuit open: immediately emit `event: error { error: "SERVICE_UNAVAILABLE" }` without attempting the call.
+
+**Acceptance criteria:**
+- Unit test: 5 consecutive mock failures open the circuit; 6th call returns the error immediately.
+- Unit test: successful response emits correct `delta` and `done` events.
+
+---
+
+### TASK-30 · Build the `RagModule` streaming endpoint
+**Goal:** Orchestrate template retrieval → data fetch → context build → Ollama forward into a single `@Sse` endpoint.
+
+**Files to create:**
+```
+apps/rag-api/src/app/rag/
+  rag.module.ts
+  rag.controller.ts      ← @Sse('stream') POST /api/rag/stream
+  rag.service.ts         ← calls TASK-27, 28, 29 services in order
+  dto/
+    rag-stream.dto.ts    ← conversationId (IsMongoId), message (IsString, MaxLength 4000),
+                            templateId (IsMongoId), role (IsString, optional)
+```
+
+**Security:** `ApiKeyAuthMiddleware` + `PromptSanitizationMiddleware` + `JwtAuthGuard` all applied before the controller method runs.
+
+**Observability:** Log per request: `requestId`, `userIdHash`, `templateId`, `role`, `model`, `dataSourceCount`, `dataSourceFailures`, `estimatedTokens`, `durationMs`.
+
+**Acceptance criteria:**
+- End-to-end test (mocked `api` + `ollama-api`): valid request streams `delta` events and finishes with `done`.
+- Missing `x-internal-api-key` → `401`.
+- Template `active: false` → `404` propagated as `event: error`.
+- Injection payload → `400`.
+
+---
+
+### TASK-31 · Build the `HealthModule`
+**Goal:** Expose liveness and readiness probes; readiness checks all three downstream dependencies.
+
+**Files to create:**
+```
+apps/rag-api/src/app/health/
+  health.module.ts
+  health.controller.ts   ← GET /api/health, GET /api/health/ready
+  health.service.ts      ← probes: MongoDB ping, GET api/health, GET ollama-api/health
+```
+
+**Response schemas:**
+```json
+// GET /api/health
+{ "status": "ok", "uptime": 123.4, "version": "1.0.0" }
+
+// GET /api/health/ready  (503 if any dep down)
+{ "mongodb": "up", "api": "up", "ollamaApi": "up" }
+```
+
+Both endpoints bypass `ApiKeyAuthMiddleware`, JWT guard, and throttler.
+
+**Acceptance criteria:** With all dependencies running, `/api/health/ready` returns `200`; shutting down MongoDB returns `503 { mongodb: "down", ... }`.
+
+---
+
+### TASK-32 · Update `api` to route chat through `rag-api`
+**Goal:** When a `templateId` is present in the chat request, `api` forwards the call to `rag-api` with the internal API key; otherwise falls back to the existing direct Ollama path.
+
+**Files to modify:**
+- `apps/api/src/app/chat/dto/send-message.dto.ts` — add optional `templateId: IsMongoId()` field.
+- `apps/api/src/app/chat/chat.service.ts` — if `templateId` is set, POST to `{RAG_API_URL}/api/rag/stream` with `x-internal-api-key` + forwarded JWT and pipe the SSE response back.
+- Add `RAG_API_URL` env var (`apps/api/.env`, default `http://localhost:3002`).
+
+**Acceptance criteria:** Sending `{ conversationId, message, templateId }` from the UI results in an SSE stream that includes template-enriched context tokens.
+
+---
+
+### TASK-33 · Write `rag-api` unit and integration tests
+**Goal:** Achieve ≥ 80% line coverage; cover all security-critical paths.
+
+**Test files to create:**
+```
+apps/rag-api/src/
+  app/templates/templates.service.spec.ts
+  app/rag/services/data-source-fetcher.service.spec.ts
+  app/rag/services/context-builder.service.spec.ts
+  app/rag/services/ollama-forwarder.service.spec.ts
+  app/rag/middleware/prompt-sanitization.middleware.spec.ts
+  app/rag/middleware/api-key-auth.middleware.spec.ts
+apps/rag-api-e2e/ (integration, Supertest)
+  happy path, missing API key, invalid JWT, injection attempt,
+  template not found (404), role mismatch, single data source failure,
+  template CRUD (admin vs non-admin)
+```
+
+**Mocking:** Mongoose with `@nestjs/testing` + `mongodb-memory-server`; HTTP calls to `api` and `ollama-api` with `nock` or `jest.spyOn`.
+
+**Acceptance criteria:** `npx nx test rag-api --coverage` shows ≥ 80% line coverage; `npx nx e2e rag-api-e2e` passes all integration cases.
+
+---
+
+## Phase 9 — UI Templates Management
+
+### TASK-34 · Add `templates.types.ts` and `templates.api.ts`
+**Goal:** Define TypeScript types and the API layer for template CRUD against `rag-api`.
+
+**Files to create:**
+```
+apps/ui/src/app/features/templates/api/
+  templates.types.ts    ← Template, DataSource interfaces mirroring the server schema
+  templates.api.ts      ← axios functions using VITE_RAG_API_BASE_URL + JWT from AuthContext
+```
+
+**Functions in `templates.api.ts`:** `listTemplates`, `getTemplate(id)`, `createTemplate(dto)`, `updateTemplate(id, dto)`, `deleteTemplate(id)`.
+
+**Acceptance criteria:** TypeScript compiles without errors; each function builds the correct URL and attaches the `Authorization` header.
+
+---
+
+### TASK-35 · Add TanStack Query hooks for templates
+**Goal:** Wrap the API functions in reusable hooks.
+
+**Files to create:**
+```
+apps/ui/src/app/features/templates/hooks/
+  useTemplates.ts        ← useQuery: GET /api/templates
+  useTemplate.ts         ← useQuery: GET /api/templates/:id
+  useCreateTemplate.ts   ← useMutation: POST /api/templates
+  useUpdateTemplate.ts   ← useMutation: PUT /api/templates/:id
+  useDeleteTemplate.ts   ← useMutation: DELETE /api/templates/:id
+```
+
+All mutations call `queryClient.invalidateQueries(['templates'])` on success.
+
+**Acceptance criteria:** Storybook or unit tests show hooks return correct data shapes.
+
+---
+
+### TASK-36 · Build `TemplatesPage` (list view)
+**Goal:** Admin-only page listing all active templates with create/edit/delete actions.
+
+**File to create:** `apps/ui/src/app/features/templates/TemplatesPage.tsx`
+
+**Also create:**
+```
+apps/ui/src/app/features/templates/components/
+  TemplateTable.tsx          ← table: Name, Roles, Model, Data Sources count, Active, Actions
+  DeleteConfirmDialog.tsx    ← inline confirmation before DELETE call
+```
+
+**Behaviour:**
+- Fetches via `useTemplates()` hook.
+- **Create** button → `/templates/new`.
+- **Edit** → `/templates/:id/edit`.
+- **Delete** → opens `DeleteConfirmDialog`; on confirm calls `useDeleteTemplate` mutation; row removed optimistically.
+
+**Acceptance criteria:** Deleting a template removes it from the table without a page reload.
+
+---
+
+### TASK-37 · Build `TemplateFormPage` (create + edit)
+**Goal:** Shared form for creating new templates and editing existing ones.
+
+**File to create:** `apps/ui/src/app/features/templates/TemplateFormPage.tsx`
+
+**Also create:**
+```
+apps/ui/src/app/features/templates/components/
+  DataSourceEditor.tsx   ← dynamic list of data source entries with add/remove/reorder
+```
+
+**Fields:** Name (required), Roles (multi-select / comma-separated), System Prompt (textarea, required), Model (optional), Data Sources (dynamic list via `DataSourceEditor`).
+
+**Client-side validation:** name required; at least one role; system prompt required; each data source must have label and endpoint.
+
+**On save:** `POST /api/templates` (create) or `PUT /api/templates/:id` (edit); navigate to `/templates` and invalidate query cache.
+
+**Acceptance criteria:** Submitting an empty name shows an inline validation error; valid form saves and redirects.
+
+---
+
+### TASK-38 · Wire `/templates` routes with admin guard
+**Goal:** Add lazy-loaded template routes to the React Router config; non-admin users are redirected to `/dashboard`.
+
+**Files to modify:**
+- `apps/ui/src/app/app.tsx` — add lazy routes: `/templates`, `/templates/new`, `/templates/:id/edit`.
+- `apps/ui/src/app/shared/components/ProtectedRoute.tsx` (or create `AdminRoute.tsx`) — check `user.roles` includes `'admin'`; redirect to `/dashboard` if not.
+- `apps/ui/src/app/features/templates/index.ts` — barrel export.
+- `apps/ui/.env` — add `VITE_RAG_API_BASE_URL=http://localhost:3002`.
+
+**Acceptance criteria:** Non-admin user navigating to `/templates` is redirected to `/dashboard`; admin user sees the templates list.
+
+---
+
 ## Task Summary Table
 
 | # | Phase | Task | Effort |
@@ -579,7 +900,7 @@ DELETE /api/conversations/:id       ← delete (verify ownership)
 | 06 | Auth | AuthModule (register/login) | M |
 | 07 | Auth | JwtAuthGuard + RolesGuard | S |
 | 08 | AI | OllamaService (stream) | M |
-| 09 | AI | PromptSanitizationMiddleware | S |
+| 09 | AI | PromptSanitizationMiddleware (api) | S |
 | 10 | AI | ChatModule + SSE endpoint | L |
 | 11 | UI | Router + AuthContext + httpClient | M |
 | 12 | UI | Login + Register pages | S |
@@ -592,5 +913,22 @@ DELETE /api/conversations/:id       ← delete (verify ownership)
 | 19 | API | Conversations module | M |
 | 20 | Test | API e2e tests | M |
 | 21 | Test | Playwright smoke tests | M |
+| **22** | **RAG** | **Scaffold rag-api app** | **S** |
+| **23** | **RAG** | **Template Mongoose schema** | **S** |
+| **24** | **RAG** | **TemplatesModule (CRUD + cache)** | **M** |
+| **25** | **RAG** | **ApiKeyAuthMiddleware** | **S** |
+| **26** | **RAG** | **PromptSanitizationMiddleware (rag-api)** | **S** |
+| **27** | **RAG** | **DataSourceFetcherService** | **M** |
+| **28** | **RAG** | **ContextBuilderService** | **M** |
+| **29** | **RAG** | **OllamaForwarderService + circuit breaker** | **M** |
+| **30** | **RAG** | **RagModule streaming endpoint** | **L** |
+| **31** | **RAG** | **HealthModule** | **S** |
+| **32** | **RAG** | **Update api to route chat through rag-api** | **M** |
+| **33** | **RAG** | **rag-api unit + integration tests** | **L** |
+| **34** | **UI-Templates** | **templates.types.ts + templates.api.ts** | **S** |
+| **35** | **UI-Templates** | **TanStack Query hooks for templates** | **S** |
+| **36** | **UI-Templates** | **TemplatesPage (list view)** | **M** |
+| **37** | **UI-Templates** | **TemplateFormPage (create + edit)** | **M** |
+| **38** | **UI-Templates** | **Wire /templates routes with admin guard** | **S** |
 
 **Effort scale:** XS < 30 min · S < 1 h · M < 3 h · L < 6 h
